@@ -149,7 +149,7 @@ def split_k_segment_layout(
     SLIDING_WINDOW: tl.constexpr,
     TILE_SIZE: tl.constexpr,
     WINDOW_SEGMENTS: tl.constexpr,
-    min_tiles_per_segment=1,
+    unsplit_len=0,
 ):
     """Split-K (3D) segment layout of one sequence.
 
@@ -158,9 +158,8 @@ def split_k_segment_layout(
     tiles_per_segment)` and segments `s >= num_active` have no tiles. The
     segments split the whole sequence, or with `WINDOW_SEGMENTS` only the
     sliding window of a single decode query at position `seq_len - 1` (as
-    pruned by `compute_tile_loop_bounds`). `min_tiles_per_segment` is a
-    floor on the segment length, set from the whole batch when segments are
-    sized by length, so a short sequence uses fewer segments. Shared by
+    pruned by `compute_tile_loop_bounds`). A sequence of at most
+    `unsplit_len` tokens stays in one segment. Shared by
     `kernel_unified_attention` and `reduce_segments`, which must agree on
     the layout.
     """
@@ -170,9 +169,9 @@ def split_k_segment_layout(
     else:
         base_tile = 0
         num_tiles = cdiv_fn(seq_len, TILE_SIZE)
-    tiles_per_segment = tl.maximum(
-        cdiv_fn(num_tiles, NUM_SEGMENTS), min_tiles_per_segment
-    )
+    tiles_per_segment = cdiv_fn(num_tiles, NUM_SEGMENTS)
+    if seq_len <= unsplit_len:
+        tiles_per_segment = num_tiles
     num_active = cdiv_fn(num_tiles, tiles_per_segment)
     return base_tile, tiles_per_segment, num_active
 

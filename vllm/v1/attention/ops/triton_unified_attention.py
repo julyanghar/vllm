@@ -19,7 +19,6 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
-    cdiv_fn,
     compute_kv_seq_mask,
     compute_tile_loop_bounds,
     find_seq_idx,
@@ -417,15 +416,14 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
-    # 3D only: size the segments by the batch instead of by each sequence.
-    # ``min_tokens_per_segment_ptr`` holds a floor on a segment's length,
-    # updated every step from the batch's longest and total KV, so a short
-    # sequence fits in its first segment while a long one is cut into up to
-    # ``NUM_SEGMENTS_PER_SEQ``. A sequence that fits in one segment writes
-    # its final output here and ``reduce_segments`` skips it, so the
-    # reduction must be launched with the same flag and pointer.
+    # 3D only: split only the sequences that are long for this batch.
+    # ``unsplit_len_ptr`` holds the longest sequence, in tokens, that stays
+    # in one segment, updated every step; 2**31 - 1 when no sequence is
+    # split. A sequence in one segment writes its final output here and
+    # ``reduce_segments`` skips it, so the reduction must be launched with
+    # the same flag and pointer.
     LENGTH_AWARE_SEGMENTS: tl.constexpr = False,
-    min_tokens_per_segment_ptr=None,
+    unsplit_len_ptr=None,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -464,6 +462,12 @@ def kernel_unified_attention(
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     segm_idx = tl.program_id(2) if IS_3D else 0
+    unsplit_len = 0
+    if IS_3D and LENGTH_AWARE_SEGMENTS:
+        unsplit_len = tl.load(unsplit_len_ptr)
+        # No sequence is split: leave before the sequence lookup.
+        if segm_idx > 0 and unsplit_len == 2147483647:
+            return
 
     (
         seq_idx,
@@ -479,18 +483,13 @@ def kernel_unified_attention(
         return
 
     if IS_3D:
-        min_tiles_per_segment = 1
-        if LENGTH_AWARE_SEGMENTS:
-            min_tiles_per_segment = cdiv_fn(
-                tl.load(min_tokens_per_segment_ptr), TILE_SIZE
-            )
         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
             seq_len,
             NUM_SEGMENTS_PER_SEQ,
             SLIDING_WINDOW,
             TILE_SIZE,
             WINDOW_SEGMENTS,
-            min_tiles_per_segment,
+            unsplit_len,
         )
         if segm_idx >= num_active_segments:
             return
@@ -923,10 +922,17 @@ def reduce_segments(
     SLIDING_WINDOW: tl.constexpr = 0,
     # Must match the kernel_unified_attention launch (see there).
     LENGTH_AWARE_SEGMENTS: tl.constexpr = False,
-    min_tokens_per_segment_ptr=None,
+    unsplit_len_ptr=None,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
+
+    unsplit_len = 0
+    if LENGTH_AWARE_SEGMENTS:
+        unsplit_len = tl.load(unsplit_len_ptr)
+        # No sequence is split: the kernel wrote every output.
+        if unsplit_len == 2147483647:
+            return
 
     # Graph padding must be rejected before sequence lookup or scratch access.
     if query_token_idx >= tl.load(query_start_len_ptr + num_seqs):
@@ -942,16 +948,13 @@ def reduce_segments(
         return
 
     # number of segments for this particular sequence
-    min_tiles_per_segment = 1
-    if LENGTH_AWARE_SEGMENTS:
-        min_tiles_per_segment = cdiv_fn(tl.load(min_tokens_per_segment_ptr), TILE_SIZE)
     _, _, act_num_segments = split_k_segment_layout(
         seq_len,
         NUM_SEGMENTS_PER_SEQ,
         SLIDING_WINDOW,
         TILE_SIZE,
         WINDOW_SEGMENTS,
-        min_tiles_per_segment,
+        unsplit_len,
     )
     if LENGTH_AWARE_SEGMENTS and act_num_segments == 1:
         # kernel_unified_attention wrote this sequence's output directly.
@@ -1271,10 +1274,13 @@ def unified_attention(
     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
     # False forces the whole-sequence split (for testing and A/B runs).
     window_aware_segments: bool = True,
-    # One-element int32 tensor with the shortest segment, in tokens, for the
-    # 3D path (see LENGTH_AWARE_SEGMENTS in kernel_unified_attention). None
-    # splits every sequence into num_par_softmax_segments equal segments.
-    min_tokens_per_segment: torch.Tensor | None = None,
+    # One int32 refreshed every step: the longest sequence, in tokens, that
+    # stays in one 3D segment, 2**31 - 1 when no sequence is split (see
+    # LENGTH_AWARE_SEGMENTS in kernel_unified_attention). With it,
+    # single-query decode of plain causal attention runs in 3D at any batch
+    # size the scratch holds. None keeps seq_threshold_3D and splits every
+    # sequence into num_par_softmax_segments segments.
+    unsplit_len: torch.Tensor | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1533,8 +1539,23 @@ def unified_attention(
     # 2. max_seqlen_q > 1 and either it exceeds MAX_3D_QUERY_LEN, masking is
     #    non-causal, per-sequence causal, or mm-prefix, or the tuned
     #    large-head path applies, or
-    # 3. The number of Q blocks exceeds seq_threshold_3D, or
+    # 3. The number of Q blocks exceeds seq_threshold_3D, unless only long
+    #    sequences are split (below), or
     # 4. Batch invariance is enabled
+    length_aware_segments = (
+        unsplit_len is not None
+        and max_seqlen_q == 1
+        and use_causal
+        and not use_per_seq_causal
+        and sliding_window_val == 0
+        and not use_mm_prefix
+        and not use_rswa
+        and not use_td_qo
+    )
+    above_threshold = (
+        seq_threshold_3D is not None
+        and num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+    )
     use_3d = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
@@ -1551,7 +1572,7 @@ def unified_attention(
                 or tuned_large_head
             )
         )
-        or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+        or (above_threshold and not length_aware_segments)
         or is_batch_invariant
     )
     if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
@@ -1707,12 +1728,7 @@ def unified_attention(
         and not use_mm_prefix
         and not use_rswa
     )
-    length_aware_segments = (
-        use_3d
-        and min_tokens_per_segment is not None
-        and not window_segments
-        and not use_td_qo
-    )
+    length_aware_segments = length_aware_segments and use_3d
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
     # caches and their strides are passed as ``None`` when the
@@ -1744,6 +1760,10 @@ def unified_attention(
     else:
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
         tile_size = TILE_SIZE_DECODE
+        if length_aware_segments and above_threshold:
+            # Keep the 2D tile past the threshold: a sequence in one segment
+            # is then computed exactly as by the 2D kernel.
+            tile_size = TILE_SIZE_PREFILL
 
     launch_kwargs: dict[str, int] = {}
     # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and
@@ -1856,9 +1876,7 @@ def unified_attention(
         K_ALIGN=k_align,
         V_ALIGN=v_align,
         LENGTH_AWARE_SEGMENTS=length_aware_segments,
-        min_tokens_per_segment_ptr=(
-            min_tokens_per_segment if length_aware_segments else None
-        ),
+        unsplit_len_ptr=unsplit_len if length_aware_segments else None,
         **launch_kwargs,
     )
 
@@ -1875,7 +1893,7 @@ def unified_attention(
             output_stride_0=out.stride(0),
             output_stride_1=out.stride(1),
             block_table_stride=block_table.stride(0),
-            TILE_SIZE=TILE_SIZE_DECODE,
+            TILE_SIZE=tile_size,
             HEAD_SIZE=head_size,
             HEAD_SIZE_PADDED=head_size_padded,
             query_start_len_ptr=cu_seqlens_q,
@@ -1885,7 +1903,5 @@ def unified_attention(
             SLIDING_WINDOW=sliding_window_val if window_segments else 0,
             USE_FP8=output_scale is not None,
             LENGTH_AWARE_SEGMENTS=length_aware_segments,
-            min_tokens_per_segment_ptr=(
-                min_tokens_per_segment if length_aware_segments else None
-            ),
+            unsplit_len_ptr=unsplit_len if length_aware_segments else None,
         )

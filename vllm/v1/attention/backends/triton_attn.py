@@ -57,11 +57,9 @@ logger = init_logger(__name__)
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
-# Length-aware split-KV (AttentionConfig.triton_attn_length_aware_split_kv):
-# on by default from this max_model_len, and the segment-length floor targets
-# this many programs per SM for the whole batch.
+# AttentionConfig.triton_attn_length_aware_split_kv is on by default from this
+# max_model_len.
 LENGTH_AWARE_SPLIT_MIN_MODEL_LEN = 8192
-LENGTH_AWARE_PROGRAMS_PER_SM = 2
 
 
 @dataclass
@@ -95,15 +93,16 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
-    # One-element int32 floor on a 3D segment's length, in tokens; None
-    # splits every sequence into num_par_softmax_segments equal segments.
-    min_tokens_per_segment: torch.Tensor | None = None
+    # See unsplit_len in unified_attention.
+    unsplit_len: torch.Tensor | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+    # Whether the backend passes unsplit_len to its kernel.
+    supports_length_aware_split: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -155,28 +154,26 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 key=lambda x: abs(x - self.seq_threshold_3D),
             )
 
-        # Length-aware split-KV: run decode batches of every size in 3D and size
-        # the segments from the whole batch (LENGTH_AWARE_SEGMENTS in
-        # kernel_unified_attention). Past the threshold above, the 2D kernel
-        # reads each sequence's KV in one program per KV head, so one long
-        # request among many short ones sets the duration of the call. The INT4
-        # launcher keeps its own 2D/3D choice.
+        # Length-aware split-KV (LENGTH_AWARE_SEGMENTS in
+        # kernel_unified_attention): above the threshold, the 2D kernel reads
+        # each sequence's KV in one program per KV head, so one long request
+        # decoded with many short ones sets the duration of the call. With
+        # unsplit_len, single-query decode runs in 3D at any batch size instead
+        # and splits only the sequences that are long for the batch.
         length_aware = vllm_config.attention_config.triton_attn_length_aware_split_kv
         if length_aware is None:
             length_aware = (
-                model_config.max_model_len >= LENGTH_AWARE_SPLIT_MIN_MODEL_LEN
+                current_platform.is_cuda()
+                and current_platform.is_device_capability((8, 9))
+                and model_config.max_model_len >= LENGTH_AWARE_SPLIT_MIN_MODEL_LEN
             )
-        self.length_aware_split = (
+        self.unsplit_len: torch.Tensor | None = None
+        if (
             length_aware is True
+            and self.supports_length_aware_split
             and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
-        )
-        self.min_tokens_per_segment: torch.Tensor | None = None
-        if self.length_aware_split:
-            self.seq_threshold_3D = vllm_config.scheduler_config.max_num_seqs
-            self.min_tokens_per_segment = torch.ones(
-                1, dtype=torch.int32, device=device
-            )
-            self.num_compute_units = current_platform.num_compute_units()
+        ):
+            self.unsplit_len = torch.zeros(1, dtype=torch.int32, device=device)
 
         self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
         # On SM120, batches whose 16-segment decode grid under-fills the SMs use
@@ -217,6 +214,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
         )
         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        if self.unsplit_len is not None:
+            max_num_tokens_3d = max(
+                max_num_tokens_3d, vllm_config.scheduler_config.max_num_seqs
+            )
         if self.max_seqs_64_segments > 0:
             self.num_par_softmax_segments = 64
             # build() reuses this scratch at 16 segments with proportionally more rows.
@@ -316,11 +317,9 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 -1, self.num_heads_q, segments
             )
 
-        if self.length_aware_split:
-            self._update_min_tokens_per_segment(
-                common_attn_metadata, attn_metadata.num_par_softmax_segments
-            )
-            attn_metadata.min_tokens_per_segment = self.min_tokens_per_segment
+        if self.unsplit_len is not None:
+            self._update_unsplit_len(common_attn_metadata)
+            attn_metadata.unsplit_len = self.unsplit_len
 
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if mm_ranges is not None:
@@ -342,14 +341,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 
         return attn_metadata
 
-    def _update_min_tokens_per_segment(
-        self, common_attn_metadata: CommonAttentionMetadata, num_segments: int
+    def _update_unsplit_len(
+        self, common_attn_metadata: CommonAttentionMetadata
     ) -> None:
-        """Set the 3D segment-length floor for this step: the longest sequence
-        split into num_segments segments, or the whole batch spread over
-        LENGTH_AWARE_PROGRAMS_PER_SM programs per SM, whichever is longer.
-        Shorter sequences then take fewer segments. Written to a persistent
-        device tensor so that CUDA graph replays read the current value."""
+        """Set this step's unsplit_len: a sequence with at most the batch's KV
+        per MIN_LAUNCH_GRID_SIZE_2D programs (per KV head) stays in one
+        segment, as every sequence of an equal-length batch above
+        seq_threshold_3D does; a longer one is split as before. 2**31 - 1 when
+        no sequence is longer. Written to a persistent device tensor so that
+        CUDA graph replays read the current value."""
         num_reqs = common_attn_metadata.num_reqs
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         if seq_lens_cpu is not None and num_reqs > 0:
@@ -359,16 +359,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         else:
             longest = common_attn_metadata.max_seq_len
             total = longest * max(num_reqs, 1)
-        floor = max(
-            cdiv(longest, num_segments),
-            cdiv(
-                total * self.num_heads_kv,
-                LENGTH_AWARE_PROGRAMS_PER_SM * self.num_compute_units,
-            ),
-            1,
-        )
-        assert self.min_tokens_per_segment is not None
-        self.min_tokens_per_segment.fill_(floor)
+        unsplit_len = cdiv(total * self.num_heads_kv, MIN_LAUNCH_GRID_SIZE_2D)
+        if longest <= unsplit_len:
+            unsplit_len = torch.iinfo(torch.int32).max
+        assert self.unsplit_len is not None
+        self.unsplit_len.fill_(unsplit_len)
 
     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
         pass
@@ -819,7 +814,7 @@ class TritonAttentionImpl(AttentionImpl):
             mm_prefix_clamp_sliding_window=getattr(
                 layer, "mm_prefix_clamp_sliding_window", False
             ),
-            min_tokens_per_segment=attn_metadata.min_tokens_per_segment,
+            unsplit_len=attn_metadata.unsplit_len,
         )
 
         return output

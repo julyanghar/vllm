@@ -509,12 +509,13 @@ def test_speculative_splitk_matches_reference(
     ],
 )
 @pytest.mark.parametrize("num_heads", [(32, 8), (8, 1)])
-# 1: every sequence split into 16 segments as before; 1024: short sequences in
-# one segment (written directly), long ones in several; 1 << 20: every
-# sequence in one segment.
-@pytest.mark.parametrize("min_tokens_per_segment", [1, 1024, 1 << 20])
+# 0: every sequence split as before; 1024: short sequences in one segment
+# (written directly), long ones split; 1 << 20: every sequence in one segment;
+# 2**31 - 1: no sequence is split, so later segments and reduce_segments
+# return before the sequence lookup.
+@pytest.mark.parametrize("unsplit_len", [0, 1024, 1 << 20, 2**31 - 1])
 def test_length_aware_splitk_matches_reference(
-    monkeypatch, seq_lens, num_heads, min_tokens_per_segment
+    monkeypatch, seq_lens, num_heads, unsplit_len
 ):
     reduce_grids = _spy_reduce_segments(monkeypatch)
     test_triton_unified_attn(
@@ -527,10 +528,29 @@ def test_length_aware_splitk_matches_reference(
         soft_cap=None,
         num_blocks=2048,
         q_dtype=None,
-        seq_threshold_3D=len(seq_lens),
-        min_tokens_per_segment=min_tokens_per_segment,
+        # Length-aware single-query decode runs in 3D past the threshold.
+        seq_threshold_3D=1,
+        unsplit_len=unsplit_len,
     )
     assert len(reduce_grids) == 1
+
+
+def test_length_aware_split_keeps_threshold_with_sliding_window(monkeypatch):
+    reduce_grids = _spy_reduce_segments(monkeypatch)
+    test_triton_unified_attn(
+        seq_lens=[(1, 512)] * 38 + [(1, 16384)],
+        num_heads=(32, 8),
+        head_size=128,
+        sliding_window=256,
+        dtype=torch.bfloat16,
+        block_size=16,
+        soft_cap=None,
+        num_blocks=2048,
+        q_dtype=None,
+        seq_threshold_3D=16,
+        unsplit_len=1024,
+    )
+    assert not reduce_grids
 
 
 def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
@@ -925,7 +945,7 @@ def test_triton_unified_attn(
     num_blocks: int,
     q_dtype: torch.dtype | None,
     seq_threshold_3D: int,
-    min_tokens_per_segment: int | None = None,
+    unsplit_len: int | None = None,
 ) -> None:
     torch.set_default_device(DEVICE_TYPE)
 
@@ -984,6 +1004,9 @@ def test_triton_unified_attn(
     scratch_rows = seq_threshold_3D * (
         max_query_len if max_query_len <= MAX_3D_QUERY_LEN else 1
     )
+    if unsplit_len is not None:
+        # As TritonAttentionMetadataBuilder sizes it for length-aware segments.
+        scratch_rows = max(scratch_rows, num_seqs)
     softmax_segm_output = torch.empty(
         (scratch_rows, num_query_heads, num_par_softmax_segments, head_size_padded),
         dtype=torch.float32,
@@ -1020,10 +1043,10 @@ def test_triton_unified_attn(
         softmax_segm_max=softmax_segm_max,
         softmax_segm_expsum=softmax_segm_expsum,
         kv_quant_mode=kv_quant_mode,
-        min_tokens_per_segment=(
+        unsplit_len=(
             None
-            if min_tokens_per_segment is None
-            else torch.tensor([min_tokens_per_segment], dtype=torch.int32)
+            if unsplit_len is None
+            else torch.tensor([unsplit_len], dtype=torch.int32)
         ),
     )
 

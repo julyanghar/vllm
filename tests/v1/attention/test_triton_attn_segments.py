@@ -166,23 +166,23 @@ def test_split_k_scratch_rows_follow_speculative_config(
     assert builder.softmax_segm_expsum.shape == (rows, 8, 16)
 
 
-# Length-aware split-KV: every decode batch runs in 3D, the scratch covers
-# max_num_seqs rows, and each step sets the segment-length floor from the
-# batch: max(cdiv(longest, 16), cdiv(total * H_kv, 2 * SMs)), SMs = 188 here.
-@pytest.mark.parametrize("builder_cls", BUILDERS)
+# Length-aware split-KV: the scratch covers max_num_seqs rows (unified_attention
+# then runs single-query decode of any batch size in 3D) while seq_threshold_3D
+# keeps its value, and each step writes unsplit_len = cdiv(total * H_kv, 128),
+# or 2**31 - 1 when no sequence is longer.
 @pytest.mark.parametrize(
-    "seq_lens,floor",
+    "seq_lens,unsplit_len",
     [
-        ([128] * 15 + [16384], 16384 // 16),
-        ([4096] * 64, -(-(4096 * 64 * 8) // (2 * 188))),
+        ([128] * 15 + [16384], (128 * 15 + 16384) * 8 // 128),
+        ([4096] * 64, 2**31 - 1),
     ],
 )
-def test_length_aware_split_sets_threshold_scratch_and_floor(
-    monkeypatch, builder_cls, seq_lens, floor
+def test_length_aware_split_sizes_scratch_and_unsplit_len(
+    monkeypatch, seq_lens, unsplit_len
 ):
     builder, metadata = _build(
         monkeypatch,
-        builder_cls,
+        TritonAttentionMetadataBuilder,
         (8, 9),
         8,
         [1] * len(seq_lens),
@@ -190,23 +190,32 @@ def test_length_aware_split_sets_threshold_scratch_and_floor(
         length_aware=True,
         seq_lens=seq_lens,
     )
-    assert builder.seq_threshold_3D == 64
+    assert builder.seq_threshold_3D == 128 // 8
     assert builder.softmax_segm_max.shape[0] == 64
-    assert metadata.min_tokens_per_segment is builder.min_tokens_per_segment
-    assert metadata.min_tokens_per_segment.item() == floor
+    assert metadata.unsplit_len is builder.unsplit_len
+    assert metadata.unsplit_len.item() == unsplit_len
 
 
-# The INT4 launcher keeps its own 2D/3D choice.
-def test_length_aware_split_skips_int4(monkeypatch):
+# The INT4 launcher and the DiffKV kernel keep their own 2D/3D choice.
+@pytest.mark.parametrize(
+    "builder_cls,kv_quant_mode",
+    [
+        (TritonAttentionMetadataBuilder, KVQuantMode.INT4_PER_TOKEN_HEAD),
+        (TritonAttentionDiffKVMetadataBuilder, KVQuantMode.NONE),
+    ],
+)
+def test_length_aware_split_skips_int4_and_diffkv(
+    monkeypatch, builder_cls, kv_quant_mode
+):
     builder, metadata = _build(
         monkeypatch,
-        TritonAttentionMetadataBuilder,
+        builder_cls,
         (8, 9),
         8,
         [1] * 4,
         max_num_seqs=64,
-        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+        kv_quant_mode=kv_quant_mode,
         length_aware=True,
     )
-    assert builder.seq_threshold_3D == 128 // 8
-    assert metadata.min_tokens_per_segment is None
+    assert builder.softmax_segm_max.shape[0] == 128 // 8
+    assert metadata.unsplit_len is None
