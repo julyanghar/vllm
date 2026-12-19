@@ -19,6 +19,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
+    cdiv_fn,
     compute_kv_seq_mask,
     compute_tile_loop_bounds,
     find_seq_idx,
@@ -296,7 +297,8 @@ def _store_output_td(
 def kernel_unified_attention(
     # Output destination for the 2D path.  In 3D mode per-segment partials
     # go to the ``segm_*`` tensors (see bottom of signature) and
-    # ``output_ptr`` is unused (callers may pass any non-null pointer).
+    # ``output_ptr`` is only used by sequences that fit in one segment under
+    # LENGTH_AWARE_SEGMENTS (callers otherwise may pass any non-null pointer).
     output_ptr,
     # Inputs
     query_ptr,
@@ -415,6 +417,15 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    # 3D only: size the segments by the batch instead of by each sequence.
+    # ``min_tokens_per_segment_ptr`` holds a floor on a segment's length,
+    # updated every step from the batch's longest and total KV, so a short
+    # sequence fits in its first segment while a long one is cut into up to
+    # ``NUM_SEGMENTS_PER_SEQ``. A sequence that fits in one segment writes
+    # its final output here and ``reduce_segments`` skips it, so the
+    # reduction must be launched with the same flag and pointer.
+    LENGTH_AWARE_SEGMENTS: tl.constexpr = False,
+    min_tokens_per_segment_ptr=None,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -468,14 +479,25 @@ def kernel_unified_attention(
         return
 
     if IS_3D:
+        min_tiles_per_segment = 1
+        if LENGTH_AWARE_SEGMENTS:
+            min_tiles_per_segment = cdiv_fn(
+                tl.load(min_tokens_per_segment_ptr), TILE_SIZE
+            )
         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
-            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+            seq_len,
+            NUM_SEGMENTS_PER_SEQ,
+            SLIDING_WINDOW,
+            TILE_SIZE,
+            WINDOW_SEGMENTS,
+            min_tiles_per_segment,
         )
         if segm_idx >= num_active_segments:
             return
     else:
         tiles_per_segment = 0
         segm_base_tile = 0
+        num_active_segments = 1
 
     # Number of valid query rows in this block (used by TD descriptor
     # shapes, but always computed so the variable stays in scope).
@@ -756,7 +778,26 @@ def kernel_unified_attention(
             acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
 
     # ---- Epilogue ---------------------------------------------------------
-    if IS_3D:
+    if IS_3D and LENGTH_AWARE_SEGMENTS and num_active_segments == 1:
+        # The whole sequence is in this segment: write the final output and
+        # let ``reduce_segments`` skip it.
+        acc = acc / L[:, None]
+        if USE_FP8_Q_DESCALE:
+            acc *= value_scale
+        if USE_FP8:
+            acc = acc * tl.load(out_scale)
+            acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
+        direct_output_offset = (
+            query_offset_0[:, None] * output_stride_0
+            + query_offset_1[:, None] * output_stride_1
+            + offs_d[None, :]
+        )
+        tl.store(
+            output_ptr + direct_output_offset,
+            acc,
+            mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+        )
+    elif IS_3D:
         if USE_FP8_Q_DESCALE:
             acc *= value_scale
         # Store per-segment partials; finalized by ``reduce_segments``.
@@ -880,6 +921,9 @@ def reduce_segments(
     # produced with (see kernel_unified_attention).
     WINDOW_SEGMENTS: tl.constexpr = False,
     SLIDING_WINDOW: tl.constexpr = 0,
+    # Must match the kernel_unified_attention launch (see there).
+    LENGTH_AWARE_SEGMENTS: tl.constexpr = False,
+    min_tokens_per_segment_ptr=None,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -898,9 +942,20 @@ def reduce_segments(
         return
 
     # number of segments for this particular sequence
+    min_tiles_per_segment = 1
+    if LENGTH_AWARE_SEGMENTS:
+        min_tiles_per_segment = cdiv_fn(tl.load(min_tokens_per_segment_ptr), TILE_SIZE)
     _, _, act_num_segments = split_k_segment_layout(
-        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+        seq_len,
+        NUM_SEGMENTS_PER_SEQ,
+        SLIDING_WINDOW,
+        TILE_SIZE,
+        WINDOW_SEGMENTS,
+        min_tiles_per_segment,
     )
+    if LENGTH_AWARE_SEGMENTS and act_num_segments == 1:
+        # kernel_unified_attention wrote this sequence's output directly.
+        return
 
     # create masks for subsequent loads
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
@@ -1216,6 +1271,10 @@ def unified_attention(
     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
     # False forces the whole-sequence split (for testing and A/B runs).
     window_aware_segments: bool = True,
+    # One-element int32 tensor with the shortest segment, in tokens, for the
+    # 3D path (see LENGTH_AWARE_SEGMENTS in kernel_unified_attention). None
+    # splits every sequence into num_par_softmax_segments equal segments.
+    min_tokens_per_segment: torch.Tensor | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1648,6 +1707,12 @@ def unified_attention(
         and not use_mm_prefix
         and not use_rswa
     )
+    length_aware_segments = (
+        use_3d
+        and min_tokens_per_segment is not None
+        and not window_segments
+        and not use_td_qo
+    )
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
     # caches and their strides are passed as ``None`` when the
@@ -1790,6 +1855,10 @@ def unified_attention(
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
+        LENGTH_AWARE_SEGMENTS=length_aware_segments,
+        min_tokens_per_segment_ptr=(
+            min_tokens_per_segment if length_aware_segments else None
+        ),
         **launch_kwargs,
     )
 
@@ -1815,4 +1884,8 @@ def unified_attention(
             WINDOW_SEGMENTS=window_segments,
             SLIDING_WINDOW=sliding_window_val if window_segments else 0,
             USE_FP8=output_scale is not None,
+            LENGTH_AWARE_SEGMENTS=length_aware_segments,
+            min_tokens_per_segment_ptr=(
+                min_tokens_per_segment if length_aware_segments else None
+            ),
         )

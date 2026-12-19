@@ -86,6 +86,15 @@ class AttentionConfig:
     """If set to True/False, use or don't use the TRTLLM attention backend
     in flashinfer. If None, auto-detect the attention backend in flashinfer."""
 
+    triton_attn_length_aware_split_kv: bool | None = None
+    """TRITON_ATTN backend: run decode batches of every size through the
+    split-KV (3D) kernel and size its segments from the whole batch, so a
+    long request decoded with many short ones is split across programs
+    instead of being read by one program per KV head. Uniform batches of short
+    requests pay a few percent, and the split-KV scratch grows to
+    max_num_seqs rows. None (default) enables it when max_model_len >= 8192.
+    Has no effect with an INT4 per-token-head KV cache."""
+
     disable_flashinfer_q_quantization: bool = False
     """If set, when using fp8 kv, do not quantize Q to fp8."""
 

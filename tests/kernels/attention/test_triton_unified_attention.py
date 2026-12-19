@@ -501,6 +501,38 @@ def test_speculative_splitk_matches_reference(
     assert len(reduce_grids) == 1
 
 
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        pytest.param([(1, 512)] * 38 + [(1, 16384)], id="one-long-decode"),
+        pytest.param([(1, 300), (1, 17), (1, 5000), (1, 1), (1, 4096)], id="ragged"),
+    ],
+)
+@pytest.mark.parametrize("num_heads", [(32, 8), (8, 1)])
+# 1: every sequence split into 16 segments as before; 1024: short sequences in
+# one segment (written directly), long ones in several; 1 << 20: every
+# sequence in one segment.
+@pytest.mark.parametrize("min_tokens_per_segment", [1, 1024, 1 << 20])
+def test_length_aware_splitk_matches_reference(
+    monkeypatch, seq_lens, num_heads, min_tokens_per_segment
+):
+    reduce_grids = _spy_reduce_segments(monkeypatch)
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size=128,
+        sliding_window=None,
+        dtype=torch.bfloat16,
+        block_size=16,
+        soft_cap=None,
+        num_blocks=2048,
+        q_dtype=None,
+        seq_threshold_3D=len(seq_lens),
+        min_tokens_per_segment=min_tokens_per_segment,
+    )
+    assert len(reduce_grids) == 1
+
+
 def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
     reduce_grids = _spy_reduce_segments(monkeypatch)
     test_triton_unified_attn_bf16_query_fp8_kv(
@@ -893,6 +925,7 @@ def test_triton_unified_attn(
     num_blocks: int,
     q_dtype: torch.dtype | None,
     seq_threshold_3D: int,
+    min_tokens_per_segment: int | None = None,
 ) -> None:
     torch.set_default_device(DEVICE_TYPE)
 
@@ -987,6 +1020,11 @@ def test_triton_unified_attn(
         softmax_segm_max=softmax_segm_max,
         softmax_segm_expsum=softmax_segm_expsum,
         kv_quant_mode=kv_quant_mode,
+        min_tokens_per_segment=(
+            None
+            if min_tokens_per_segment is None
+            else torch.tensor([min_tokens_per_segment], dtype=torch.int32)
+        ),
     )
 
     ref_output = ref_paged_attn(

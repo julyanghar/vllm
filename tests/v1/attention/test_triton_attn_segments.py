@@ -26,6 +26,8 @@ def _build(
     num_speculative_tokens=None,
     parallel_drafting=False,
     kv_quant_mode=KVQuantMode.NONE,
+    length_aware=False,
+    seq_lens=None,
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
@@ -42,6 +44,9 @@ def _build(
         ),
         parallel_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        attention_config=SimpleNamespace(
+            triton_attn_length_aware_split_kv=length_aware
+        ),
         speculative_config=(
             None
             if num_speculative_tokens is None
@@ -62,7 +67,9 @@ def _build(
         kv_quant_mode=kv_quant_mode,
     )
     builder = builder_cls(spec, ["layer.0"], config, "cpu")
-    batch = BatchSpec(seq_lens=[128] * len(query_lens), query_lens=query_lens)
+    if seq_lens is None:
+        seq_lens = [128] * len(query_lens)
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
     metadata = builder.build(0, create_common_attn_metadata(batch, 16, "cpu"))
     assert metadata.softmax_segm_output.shape[2] == metadata.num_par_softmax_segments
     assert metadata.softmax_segm_max.shape[0] >= sum(query_lens)
@@ -157,3 +164,49 @@ def test_split_k_scratch_rows_follow_speculative_config(
     assert builder.softmax_segm_output.shape == (rows, 8, 16, 128)
     assert builder.softmax_segm_max.shape == (rows, 8, 16)
     assert builder.softmax_segm_expsum.shape == (rows, 8, 16)
+
+
+# Length-aware split-KV: every decode batch runs in 3D, the scratch covers
+# max_num_seqs rows, and each step sets the segment-length floor from the
+# batch: max(cdiv(longest, 16), cdiv(total * H_kv, 2 * SMs)), SMs = 188 here.
+@pytest.mark.parametrize("builder_cls", BUILDERS)
+@pytest.mark.parametrize(
+    "seq_lens,floor",
+    [
+        ([128] * 15 + [16384], 16384 // 16),
+        ([4096] * 64, -(-(4096 * 64 * 8) // (2 * 188))),
+    ],
+)
+def test_length_aware_split_sets_threshold_scratch_and_floor(
+    monkeypatch, builder_cls, seq_lens, floor
+):
+    builder, metadata = _build(
+        monkeypatch,
+        builder_cls,
+        (8, 9),
+        8,
+        [1] * len(seq_lens),
+        max_num_seqs=64,
+        length_aware=True,
+        seq_lens=seq_lens,
+    )
+    assert builder.seq_threshold_3D == 64
+    assert builder.softmax_segm_max.shape[0] == 64
+    assert metadata.min_tokens_per_segment is builder.min_tokens_per_segment
+    assert metadata.min_tokens_per_segment.item() == floor
+
+
+# The INT4 launcher keeps its own 2D/3D choice.
+def test_length_aware_split_skips_int4(monkeypatch):
+    builder, metadata = _build(
+        monkeypatch,
+        TritonAttentionMetadataBuilder,
+        (8, 9),
+        8,
+        [1] * 4,
+        max_num_seqs=64,
+        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+        length_aware=True,
+    )
+    assert builder.seq_threshold_3D == 128 // 8
+    assert metadata.min_tokens_per_segment is None

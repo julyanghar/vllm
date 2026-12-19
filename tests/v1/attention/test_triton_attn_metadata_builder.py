@@ -52,6 +52,7 @@ def test_split_k_segments_follow_sm_occupancy(
         ),
         parallel_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=16),
+        attention_config=SimpleNamespace(triton_attn_length_aware_split_kv=False),
         speculative_config=None,
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
@@ -95,6 +96,7 @@ def _draft_builder(builder_cls, rswa_window: int | None):
         ),
         parallel_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=16),
+        attention_config=SimpleNamespace(triton_attn_length_aware_split_kv=False),
         speculative_config=None,
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
@@ -202,6 +204,7 @@ def test_split_k_segments_follow_cu_occupancy_cdna3(
         ),
         parallel_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=32),
+        attention_config=SimpleNamespace(triton_attn_length_aware_split_kv=False),
         speculative_config=None,
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
