@@ -553,6 +553,86 @@ def test_length_aware_split_keeps_threshold_with_sliding_window(monkeypatch):
     assert not reduce_grids
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA graphs")
+@torch.inference_mode()
+def test_length_aware_split_graph_replay():
+    """One captured call replayed while the lengths and unsplit_len change in
+    place, as TritonAttentionMetadataBuilder updates them every step."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    num_seqs, num_query_heads, num_kv_heads, head_size, block_size = 32, 16, 8, 128, 16
+    max_kv_len = 4096
+    num_blocks = num_seqs * max_kv_len // block_size
+    scale = head_size**-0.5
+    query = torch.randn(num_seqs, num_query_heads, head_size, dtype=torch.bfloat16)
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(num_seqs, -1)
+    kv_lens = torch.full((num_seqs,), max_kv_len, dtype=torch.int32)
+    unsplit_len = torch.zeros(1, dtype=torch.int32)
+    output = torch.empty_like(query)
+    segm_shape = (num_seqs, num_query_heads, 16)
+
+    def run():
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=torch.arange(num_seqs + 1, dtype=torch.int32),
+            seqused_k=kv_lens,
+            max_seqlen_q=1,
+            max_seqlen_k=max_kv_len,
+            softmax_scale=scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=block_tables,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            seq_threshold_3D=16,
+            num_par_softmax_segments=16,
+            softmax_segm_output=segm_output,
+            softmax_segm_max=segm_max,
+            softmax_segm_expsum=segm_expsum,
+            unsplit_len=unsplit_len,
+        )
+
+    segm_output = torch.empty(*segm_shape, head_size, dtype=torch.float32)
+    segm_max = torch.empty(segm_shape, dtype=torch.float32)
+    segm_expsum = torch.empty(segm_shape, dtype=torch.float32)
+    run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # No split, one long request split, eight split, no split again.
+    for lens in (
+        [512] * 32,
+        [512] * 31 + [4096],
+        [128] * 24 + [4096] * 8,
+        [512] * 32,
+    ):
+        kv_lens.copy_(torch.tensor(lens, dtype=torch.int32))
+        cut = -(-sum(lens) * num_kv_heads // 128)
+        unsplit_len.fill_(cut if max(lens) > cut else 2**31 - 1)
+        output.fill_(float("nan"))
+        graph.replay()
+        ref_output = ref_paged_attn(
+            query.clone(),
+            key_cache,
+            value_cache,
+            [1] * num_seqs,
+            lens,
+            block_tables,
+            scale,
+        )
+        torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
 def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
     reduce_grids = _spy_reduce_segments(monkeypatch)
     test_triton_unified_attn_bf16_query_fp8_kv(

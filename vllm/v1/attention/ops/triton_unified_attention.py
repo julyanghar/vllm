@@ -1277,9 +1277,8 @@ def unified_attention(
     # One int32 refreshed every step: the longest sequence, in tokens, that
     # stays in one 3D segment, 2**31 - 1 when no sequence is split (see
     # LENGTH_AWARE_SEGMENTS in kernel_unified_attention). With it,
-    # single-query decode of plain causal attention runs in 3D at any batch
-    # size the scratch holds. None keeps seq_threshold_3D and splits every
-    # sequence into num_par_softmax_segments segments.
+    # single-query decode of plain causal attention above seq_threshold_3D
+    # runs in 3D instead of 2D, given scratch rows for every sequence.
     unsplit_len: torch.Tensor | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
@@ -1542,19 +1541,20 @@ def unified_attention(
     # 3. The number of Q blocks exceeds seq_threshold_3D, unless only long
     #    sequences are split (below), or
     # 4. Batch invariance is enabled
+    above_threshold = (
+        seq_threshold_3D is not None
+        and num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+    )
     length_aware_segments = (
         unsplit_len is not None
+        and above_threshold
         and max_seqlen_q == 1
         and use_causal
         and not use_per_seq_causal
         and sliding_window_val == 0
         and not use_mm_prefix
         and not use_rswa
-        and not use_td_qo
-    )
-    above_threshold = (
-        seq_threshold_3D is not None
-        and num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+        and not use_td
     )
     use_3d = not (
         seq_threshold_3D is None
@@ -1759,11 +1759,9 @@ def unified_attention(
         tile_size = TILE_SIZE_PREFILL
     else:
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
-        tile_size = TILE_SIZE_DECODE
-        if length_aware_segments and above_threshold:
-            # Keep the 2D tile past the threshold: a sequence in one segment
-            # is then computed exactly as by the 2D kernel.
-            tile_size = TILE_SIZE_PREFILL
+        # Past the threshold, keep the 2D tile: a sequence in one segment is
+        # then computed exactly as by the 2D kernel.
+        tile_size = TILE_SIZE_PREFILL if length_aware_segments else TILE_SIZE_DECODE
 
     launch_kwargs: dict[str, int] = {}
     # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and

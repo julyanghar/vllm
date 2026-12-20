@@ -86,15 +86,17 @@ class AttentionConfig:
     """If set to True/False, use or don't use the TRTLLM attention backend
     in flashinfer. If None, auto-detect the attention backend in flashinfer."""
 
-    triton_attn_length_aware_split_kv: bool | None = None
-    """TRITON_ATTN backend: run single-query decode batches of every size
-    through the split-KV (3D) kernel and split only the sequences that are
-    long for the batch, so a long request decoded with many short ones is
-    read by many programs instead of one per KV head. Applies to causal
-    attention without a sliding window; the split-KV scratch grows to
-    max_num_seqs rows. None (default) enables it on CUDA SM 8.9 when
-    max_model_len >= 8192. Has no effect with an INT4 per-token-head KV cache
-    or the DiffKV backend."""
+    triton_attn_length_aware_split_kv: bool = False
+    """TRITON_ATTN backend: run decode batches with more sequences than the
+    2D/3D threshold (`128 // num_kv_heads`) through the split-KV (3D) kernel
+    and split only the sequences that are long for the batch, so a long
+    request decoded with many short ones is read by many programs instead of
+    one per KV head. Helps when long and short requests decode together;
+    otherwise each attention call pays for the larger 3D launch, which shows
+    most when every request is short. The split-K scratch grows to
+    max_num_seqs rows. Applies to causal attention without a sliding window;
+    no effect in batch-invariant mode, with an INT4 per-token-head KV cache
+    or with the DiffKV backend."""
 
     disable_flashinfer_q_quantization: bool = False
     """If set, when using fp8 kv, do not quantize Q to fp8."""

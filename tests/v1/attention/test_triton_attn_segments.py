@@ -166,20 +166,18 @@ def test_split_k_scratch_rows_follow_speculative_config(
     assert builder.softmax_segm_expsum.shape == (rows, 8, 16)
 
 
-# Length-aware split-KV: the scratch covers max_num_seqs rows (unified_attention
-# then runs single-query decode of any batch size in 3D) while seq_threshold_3D
-# keeps its value, and each step writes unsplit_len = cdiv(total * H_kv, 128),
-# or 2**31 - 1 when no sequence is longer.
+# Length-aware split-KV: only single-query decode above seq_threshold_3D gets
+# the longer scratch view (16 segments, a row per request) and
+# unsplit_len = cdiv(total * H_kv, 128), or 2**31 - 1 when no sequence is
+# longer; the builder's own buffers keep their rows.
 @pytest.mark.parametrize(
     "seq_lens,unsplit_len",
     [
-        ([128] * 15 + [16384], (128 * 15 + 16384) * 8 // 128),
+        ([128] * 16 + [16384], (128 * 16 + 16384) * 8 // 128),
         ([4096] * 64, 2**31 - 1),
     ],
 )
-def test_length_aware_split_sizes_scratch_and_unsplit_len(
-    monkeypatch, seq_lens, unsplit_len
-):
+def test_length_aware_split_decode_above_threshold(monkeypatch, seq_lens, unsplit_len):
     builder, metadata = _build(
         monkeypatch,
         TritonAttentionMetadataBuilder,
@@ -191,22 +189,46 @@ def test_length_aware_split_sizes_scratch_and_unsplit_len(
         seq_lens=seq_lens,
     )
     assert builder.seq_threshold_3D == 128 // 8
-    assert builder.softmax_segm_max.shape[0] == 64
+    assert builder.softmax_segm_max.shape[0] == 128 // 8
+    assert metadata.softmax_segm_max.shape[0] == 64
     assert metadata.unsplit_len is builder.unsplit_len
     assert metadata.unsplit_len.item() == unsplit_len
 
 
-# The INT4 launcher and the DiffKV kernel keep their own 2D/3D choice.
+# Multi-query steps (16 requests x 8 tokens do not fit the 16 rows, so they
+# stay 2D) and decode at or below the threshold see the usual scratch.
+def test_length_aware_split_keeps_scratch_elsewhere(monkeypatch):
+    builder, _ = _build(
+        monkeypatch,
+        TritonAttentionMetadataBuilder,
+        (8, 9),
+        8,
+        [1] * 4,
+        max_num_seqs=64,
+        length_aware=True,
+    )
+    for query_lens in ([8] * 16, [1] * 16):
+        batch = BatchSpec(seq_lens=[128] * len(query_lens), query_lens=query_lens)
+        metadata = builder.build(0, create_common_attn_metadata(batch, 16, "cpu"))
+        assert metadata.softmax_segm_max.shape[0] == 128 // 8
+        assert metadata.unsplit_len is None
+
+
+# The INT4 launcher and the DiffKV kernel keep their own 2D/3D choice, and
+# batch-invariant mode never runs 3D: no length-aware state or extra scratch.
 @pytest.mark.parametrize(
-    "builder_cls,kv_quant_mode",
+    "builder_cls,kv_quant_mode,batch_invariant",
     [
-        (TritonAttentionMetadataBuilder, KVQuantMode.INT4_PER_TOKEN_HEAD),
-        (TritonAttentionDiffKVMetadataBuilder, KVQuantMode.NONE),
+        (TritonAttentionMetadataBuilder, KVQuantMode.INT4_PER_TOKEN_HEAD, False),
+        (TritonAttentionDiffKVMetadataBuilder, KVQuantMode.NONE, False),
+        (TritonAttentionMetadataBuilder, KVQuantMode.NONE, True),
     ],
 )
-def test_length_aware_split_skips_int4_and_diffkv(
-    monkeypatch, builder_cls, kv_quant_mode
+def test_length_aware_split_skips_unsupported(
+    monkeypatch, builder_cls, kv_quant_mode, batch_invariant
 ):
+    if batch_invariant:
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     builder, metadata = _build(
         monkeypatch,
         builder_cls,
@@ -217,5 +239,5 @@ def test_length_aware_split_skips_int4_and_diffkv(
         kv_quant_mode=kv_quant_mode,
         length_aware=True,
     )
-    assert builder.softmax_segm_max.shape[0] == 128 // 8
-    assert metadata.unsplit_len is None
+    assert builder.unsplit_len is None
+    assert builder.softmax_segm_max.untyped_storage().nbytes() == 16 * 8 * 16 * 4

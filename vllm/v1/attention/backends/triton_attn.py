@@ -57,9 +57,6 @@ logger = init_logger(__name__)
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
-# AttentionConfig.triton_attn_length_aware_split_kv is on by default from this
-# max_model_len.
-LENGTH_AWARE_SPLIT_MIN_MODEL_LEN = 8192
 
 
 @dataclass
@@ -158,20 +155,14 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # kernel_unified_attention): above the threshold, the 2D kernel reads
         # each sequence's KV in one program per KV head, so one long request
         # decoded with many short ones sets the duration of the call. With
-        # unsplit_len, single-query decode runs in 3D at any batch size instead
-        # and splits only the sequences that are long for the batch.
-        length_aware = vllm_config.attention_config.triton_attn_length_aware_split_kv
-        if length_aware is None:
-            length_aware = (
-                current_platform.is_cuda()
-                and current_platform.is_device_capability((8, 9))
-                and model_config.max_model_len >= LENGTH_AWARE_SPLIT_MIN_MODEL_LEN
-            )
+        # unsplit_len, single-query decode above the threshold runs in 3D
+        # instead and splits only the sequences that are long for the batch.
         self.unsplit_len: torch.Tensor | None = None
         if (
-            length_aware is True
+            vllm_config.attention_config.triton_attn_length_aware_split_kv is True
             and self.supports_length_aware_split
             and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
+            and not envs.VLLM_BATCH_INVARIANT
         ):
             self.unsplit_len = torch.zeros(1, dtype=torch.int32, device=device)
 
@@ -214,10 +205,6 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
         )
         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
-        if self.unsplit_len is not None:
-            max_num_tokens_3d = max(
-                max_num_tokens_3d, vllm_config.scheduler_config.max_num_seqs
-            )
         if self.max_seqs_64_segments > 0:
             self.num_par_softmax_segments = 64
             # build() reuses this scratch at 16 segments with proportionally more rows.
@@ -228,9 +215,22 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                     self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
                 ),
             )
+        # Length-aware steps (see build()) need 16-segment rows for every
+        # decode request; they get a longer view of the same storage, so every
+        # other step keeps the rows above.
+        num_rows = max_num_tokens_3d
+        if self.unsplit_len is not None:
+            num_rows = max(
+                num_rows,
+                cdiv(
+                    vllm_config.scheduler_config.max_num_seqs
+                    * NUM_PAR_SOFTMAX_SEGMENTS,
+                    self.num_par_softmax_segments,
+                ),
+            )
         self.softmax_segm_output = torch.empty(
             (
-                max_num_tokens_3d,
+                num_rows,
                 self.num_heads_q,
                 self.num_par_softmax_segments,
                 headdim_padded,
@@ -239,15 +239,27 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             device=device,
         )
         self.softmax_segm_max = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
+            (num_rows, self.num_heads_q, self.num_par_softmax_segments),
             dtype=torch.float32,
             device=device,
         )
         self.softmax_segm_expsum = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
+            (num_rows, self.num_heads_q, self.num_par_softmax_segments),
             dtype=torch.float32,
             device=device,
         )
+        if self.unsplit_len is not None:
+            self.length_aware_segm_buffers = tuple(
+                buf.view(-1, self.num_heads_q, NUM_PAR_SOFTMAX_SEGMENTS, *buf.shape[3:])
+                for buf in (
+                    self.softmax_segm_output,
+                    self.softmax_segm_max,
+                    self.softmax_segm_expsum,
+                )
+            )
+            self.softmax_segm_output = self.softmax_segm_output[:max_num_tokens_3d]
+            self.softmax_segm_max = self.softmax_segm_max[:max_num_tokens_3d]
+            self.softmax_segm_expsum = self.softmax_segm_expsum[:max_num_tokens_3d]
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -317,7 +329,17 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 -1, self.num_heads_q, segments
             )
 
-        if self.unsplit_len is not None:
+        if (
+            self.unsplit_len is not None
+            and max_query_len == 1
+            and seq_lens.shape[0] > self.seq_threshold_3D
+        ):
+            attn_metadata.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
+            (
+                attn_metadata.softmax_segm_output,
+                attn_metadata.softmax_segm_max,
+                attn_metadata.softmax_segm_expsum,
+            ) = self.length_aware_segm_buffers
             self._update_unsplit_len(common_attn_metadata)
             attn_metadata.unsplit_len = self.unsplit_len
 
